@@ -1,0 +1,384 @@
+<!doctype html><html><head><meta charset=utf8><meta name=viewport content="width=device-width,initial-scale=1,viewport-fit=cover"><style>:root{color-scheme:light;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}html{scroll-padding-top:env(safe-area-inset-top,0px)}body{margin:0;padding:0;font:14px -apple-system,BlinkMacSystemFont,sans-serif;background:#fff;color:#000}img{max-width:100%}[hidden]:not([hidden=until-found i]){display:none!important}</style></head><body>
+<title>Volume shader ringan</title>
+<meta name="claude:search" content="Volume shader WebGL yang sangat ringan: Mandelbulb 3D warna-warni di layar hitam, bergaya uji volumeshader_bm. Putar dengan geser, zoom dengan cubit atau scroll, pilih mode Hemat, Normal, atau Tajam, dan lihat FPS.">
+<meta name="claude:viewport-fit-sides" content="cover">
+<style>
+/* Tata letak: kanvas memenuhi layar, satu bilah kendali tipis di bawah.
+   Sengaja hanya gelap: warna bentuknya butuh latar hitam seperti aslinya. */
+:root {
+  color-scheme: dark;
+  --bg: #000000;
+  --bar: #0d0c12;
+  --line: #2c2a39;
+  --fg: #ece9f5;
+  --muted: #9590a8;
+  --focus: #ffd479;
+  --sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+}
+html, body { height: 100%; }
+body {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--bg);
+  color: var(--fg);
+  font: 14px/1.4 var(--sans);
+}
+.stage { position: relative; flex: 1; min-height: 0; }
+canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+  touch-action: none;
+  cursor: grab;
+}
+canvas:active { cursor: grabbing; }
+.hint, .msg {
+  position: absolute;
+  left: max(16px, env(safe-area-inset-left, 0px));
+  right: max(16px, env(safe-area-inset-right, 0px));
+  margin: 0;
+}
+.hint { top: 12px; color: var(--muted); font-size: 12px; pointer-events: none; }
+.msg { top: 40%; text-align: center; }
+.bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+  padding-block: 10px;
+  padding-left: max(16px, env(safe-area-inset-left, 0px));
+  padding-right: max(16px, env(safe-area-inset-right, 0px));
+  background: var(--bar);
+  border-top: 1px solid var(--line);
+}
+.stat {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+}
+.stat b { font-size: 22px; min-width: 2ch; text-align: right; }
+.stat small { color: var(--muted); font-size: 12px; margin-left: 6px; }
+.controls { display: flex; flex-wrap: wrap; gap: 8px; }
+button {
+  min-height: 38px;
+  padding: 6px 14px;
+  font: inherit;
+  color: var(--fg);
+  background: transparent;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  cursor: pointer;
+}
+.seg { display: flex; border: 1px solid var(--line); border-radius: 6px; }
+.seg button { border: 0; border-radius: 5px; }
+.seg button[aria-pressed="true"] { background: var(--fg); color: var(--bg); }
+button:focus-visible, canvas:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+#spin { min-width: 72px; }
+</style>
+
+<main class="stage">
+  <canvas id="gl" tabindex="0" aria-label="Mandelbulb 3D. Geser atau tombol panah untuk memutar. Cubit, scroll, atau tombol plus dan minus untuk zoom."></canvas>
+  <p class="hint">Geser untuk memutar · cubit atau scroll untuk zoom</p>
+  <p class="msg" id="msg" role="alert" hidden></p>
+</main>
+<footer class="bar">
+  <div class="stat"><b id="fps">–</b><span>FPS</span><small id="info"></small></div>
+  <div class="controls">
+    <div class="seg" role="group" aria-label="Kualitas">
+      <button type="button" data-mode="hemat" aria-pressed="false">Hemat</button>
+      <button type="button" data-mode="normal" aria-pressed="true">Normal</button>
+      <button type="button" data-mode="tajam" aria-pressed="false">Tajam</button>
+    </div>
+    <button type="button" id="spin">Jeda</button>
+  </div>
+</footer>
+
+<script id="fs" type="x-shader/x-fragment">
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
+precision mediump float;
+#endif
+uniform vec2 uRes;
+uniform vec3 uEye, uRight, uUp, uFwd;
+uniform float uSteps;
+
+// (a + bi)^8 cukup tiga kali kuadrat kompleks: tanpa pow, atan, acos, sin, cos
+vec2 pow8(vec2 c) {
+  c = vec2(c.x * c.x - c.y * c.y, 2.0 * c.x * c.y);
+  c = vec2(c.x * c.x - c.y * c.y, 2.0 * c.x * c.y);
+  return vec2(c.x * c.x - c.y * c.y, 2.0 * c.x * c.y);
+}
+
+// Perkiraan jarak ke Mandelbulb pangkat 8 (5 iterasi).
+// Karena jaraknya diketahui, sinar bisa melompat jauh, bukan maju sedikit-sedikit.
+float de(vec3 p) {
+  vec3 z = p;
+  float dr = 1.0;
+  float r2 = dot(z, z);
+  for (int i = 0; i < 5; i++) {
+    if (r2 > 4.0) break;
+    float rho = length(z.xy);
+    vec2 th = pow8(vec2(z.z, rho));            // r^8 * (cos 8θ, sin 8θ)
+    vec2 ph = pow8(z.xy / max(rho, 0.00001));  // (cos 8φ, sin 8φ)
+    dr = 8.0 * r2 * r2 * r2 * sqrt(r2) * dr + 1.0;
+    z = vec3(th.y * ph, th.x) + p;
+    r2 = dot(z, z);
+  }
+  return 0.25 * log(max(r2, 0.000001)) * sqrt(r2) / dr;
+}
+
+void main() {
+  float unit = min(uRes.x, uRes.y);
+  vec2 s = (2.0 * gl_FragCoord.xy - uRes) / unit;
+  vec3 rd = normalize(uFwd + uRight * s.x + uUp * s.y);
+  vec3 color = vec3(0.0);
+
+  // Hanya sinar yang mengenai bola pembatas (jari-jari 1.2) yang dihitung
+  float b = dot(uEye, rd);
+  float h = b * b - dot(uEye, uEye) + 1.44;
+  if (h > 0.0) {
+    h = sqrt(h);
+    float t = max(-b - h, 0.0);
+    float tMax = h - b;
+    float eps = 0.0, d = 1.0;
+    for (int i = 0; i < 128; i++) {
+      eps = max(t / unit, 0.0002);             // setengah piksel sudah cukup teliti
+      d = de(uEye + rd * t);
+      if (d < eps || float(i) >= uSteps) break;
+      t += d;
+      if (t > tMax) break;
+    }
+
+    if (d < eps * 6.0 && t <= tMax) {
+      vec3 p = uEye + rd * t;
+      vec2 k = vec2(1.0, -1.0);
+      float e = max(eps, 0.0005);
+      vec3 n = normalize(
+        k.xyy * de(p + k.xyy * e) + k.yyx * de(p + k.yyx * e) +
+        k.yxy * de(p + k.yxy * e) + k.xxx * de(p + k.xxx * e));
+
+      // Cahaya dan warna meniru volumeshader_bm (dihitung di ruang kamera)
+      vec3 nv = vec3(dot(n, uRight), dot(n, uUp), -dot(n, uFwd));
+      vec3 v = normalize(vec3(s, -1.0));
+      vec3 lamp = vec3(0.276, 0.920, 0.276);
+      float spec = max(dot(reflect(v, nv), lamp), 0.0);
+      spec *= spec;
+      spec *= spec;
+      float light = spec * 0.45 + dot(nv, lamp) * 0.25 + 0.3;
+      color = (0.5 + 0.5 * sin(dot(p, p) * 10.0 + vec3(0.0, 2.05, -2.05))) * light;
+    }
+  }
+  gl_FragColor = vec4(color, 1.0);
+}
+</script>
+
+<script>
+(() => {
+  const $ = id => document.getElementById(id);
+  const canvas = $('gl'), spinBtn = $('spin');
+
+  // side: batas resolusi sisi terpendek, steps: langkah maksimum per sinar, cap: batas FPS
+  const MODES = {
+    hemat:  { side: 320, steps: 40, cap: 30 },
+    normal: { side: 520, steps: 64, cap: 60 },
+    tajam:  { side: 900, steps: 96, cap: 60 },
+  };
+  let mode = MODES.normal;
+  let yaw = 2.8, pitch = 0.4, zoom = 1.6;       // posisi kamera awal
+  let spinning = !matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+  let raf = 0, tick = 0, last = 0, busyUntil = 0;
+  let auto = 1, frames = 0, since = 0;          // resolusi otomatis dan meter FPS
+  let refresh = 1000 / 60;                      // jeda antar-frame layar (ms)
+  const pointers = new Map();
+  let u;
+
+  const gl = canvas.getContext('webgl', {
+    alpha: false, antialias: false, depth: false, stencil: false, powerPreference: 'low-power'
+  });
+
+  function fail(text) {
+    $('msg').textContent = text;
+    $('msg').hidden = false;
+  }
+
+  function setup() {
+    const prog = gl.createProgram();
+    const sources = [
+      [gl.VERTEX_SHADER, 'attribute vec2 p; void main() { gl_Position = vec4(p, 0.0, 1.0); }'],
+      [gl.FRAGMENT_SHADER, $('fs').textContent],
+    ];
+    for (const [type, src] of sources) {
+      const shader = gl.createShader(type);
+      gl.shaderSource(shader, src);
+      gl.compileShader(shader);
+      if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) console.error(gl.getShaderInfoLog(shader));
+      gl.attachShader(prog, shader);
+    }
+    gl.linkProgram(prog);
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+      fail('Shader gagal dikompilasi di GPU ini. ' + gl.getProgramInfoLog(prog));
+      return false;
+    }
+    gl.useProgram(prog);
+    gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+    const p = gl.getAttribLocation(prog, 'p');
+    gl.enableVertexAttribArray(p);
+    gl.vertexAttribPointer(p, 2, gl.FLOAT, false, 0, 0);
+    u = {};
+    for (const name of ['uRes', 'uEye', 'uRight', 'uUp', 'uFwd', 'uSteps'])
+      u[name] = gl.getUniformLocation(prog, name);
+    return true;
+  }
+
+  function draw(scale, steps) {
+    const cw = canvas.clientWidth, ch = canvas.clientHeight;
+    if (!cw || !ch) return;
+    const k = Math.min(window.devicePixelRatio || 1, mode.side * scale / Math.min(cw, ch));
+    const w = Math.round(cw * k), h = Math.round(ch * k);
+    if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+    const cy = Math.cos(yaw), sy = Math.sin(yaw), cp = Math.cos(pitch), sp = Math.sin(pitch);
+    gl.viewport(0, 0, gl.drawingBufferWidth, gl.drawingBufferHeight);
+    gl.uniform2f(u.uRes, gl.drawingBufferWidth, gl.drawingBufferHeight);
+    gl.uniform3f(u.uEye, zoom * cy * cp, zoom * sp, zoom * sy * cp);
+    gl.uniform3f(u.uRight, sy, 0, -cy);
+    gl.uniform3f(u.uUp, -sp * cy, cp, -sp * sy);
+    gl.uniform3f(u.uFwd, -cy * cp, -sp, -sy * cp);
+    gl.uniform1f(u.uSteps, steps);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  }
+
+  function schedule() {
+    if (!raf && u && !gl.isContextLost()) raf = requestAnimationFrame(frame);
+  }
+
+  function frame(now) {
+    raf = 0;
+    if (!spinning && !pointers.size && now > busyUntil) {
+      // Diam: satu gambar tajam, lalu loop berhenti sehingga GPU istirahat
+      draw(1.5, mode.steps + 32);
+      $('fps').textContent = '–';
+      $('info').textContent = `diam, GPU istirahat · ${canvas.width}×${canvas.height}`;
+      last = since = 0;
+      return;
+    }
+    raf = requestAnimationFrame(frame);
+    const every = Math.max(1, Math.round(1000 / refresh / mode.cap));
+    if (++tick % every) return;
+    if (spinning && !pointers.size && last) yaw += Math.min(now - last, 100) * 0.0005;
+    last = now;
+    draw(auto, mode.steps);
+
+    // Meter FPS; resolusi turun kalau tersendat dan naik lagi kalau longgar
+    if (!since) { since = now; frames = 0; return; }
+    frames++;
+    if (now - since < 800) return;
+    const fps = frames * 1000 / (now - since);
+    const target = 1000 / refresh / every;
+    if (fps < target * 0.8) auto = Math.max(0.5, auto * 0.85);
+    else if (fps > target * 0.93) auto = Math.min(1, auto * 1.06);
+    $('fps').textContent = Math.round(fps);
+    $('info').textContent = `${canvas.width}×${canvas.height}`;
+    since = now;
+    frames = 0;
+  }
+
+  const clamp = (x, lo, hi) => Math.min(hi, Math.max(lo, x));
+  function wake() { busyUntil = performance.now() + 250; schedule(); }
+  function rotate(dx, dy) { yaw += dx; pitch = clamp(pitch + dy, -1.5, 1.5); }
+  function zoomBy(f) { zoom = clamp(zoom * f, 1.3, 4); }
+
+  canvas.addEventListener('pointerdown', e => {
+    canvas.setPointerCapture(e.pointerId);
+    pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    wake();
+  });
+  canvas.addEventListener('pointermove', e => {
+    const p = pointers.get(e.pointerId);
+    if (!p) return;
+    if (pointers.size === 1) {
+      rotate((e.clientX - p.x) * 0.007, (e.clientY - p.y) * 0.007);
+    } else {
+      const other = [...pointers].find(([id]) => id !== e.pointerId)[1];
+      const before = Math.hypot(p.x - other.x, p.y - other.y);
+      const after = Math.hypot(e.clientX - other.x, e.clientY - other.y);
+      if (before && after) zoomBy(before / after);
+    }
+    p.x = e.clientX;
+    p.y = e.clientY;
+  });
+  for (const type of ['pointerup', 'pointercancel'])
+    canvas.addEventListener(type, e => { pointers.delete(e.pointerId); wake(); });
+  canvas.addEventListener('wheel', e => {
+    e.preventDefault();
+    zoomBy(Math.exp(e.deltaY * 0.001));
+    wake();
+  }, { passive: false });
+  canvas.addEventListener('keydown', e => {
+    const keys = {
+      ArrowLeft: () => rotate(-0.1, 0), ArrowRight: () => rotate(0.1, 0),
+      ArrowUp: () => rotate(0, -0.1), ArrowDown: () => rotate(0, 0.1),
+      '+': () => zoomBy(0.9), '=': () => zoomBy(0.9), '-': () => zoomBy(1.1),
+    };
+    if (!keys[e.key]) return;
+    e.preventDefault();
+    keys[e.key]();
+    wake();
+  });
+
+  const label = () => { spinBtn.textContent = spinning ? 'Jeda' : 'Putar'; };
+  spinBtn.addEventListener('click', () => {
+    spinning = !spinning;
+    last = since = 0;
+    label();
+    schedule();
+  });
+  const modeButtons = document.querySelectorAll('[data-mode]');
+  for (const button of modeButtons)
+    button.addEventListener('click', () => {
+      mode = MODES[button.dataset.mode];
+      auto = 1;
+      since = 0;
+      modeButtons.forEach(b => b.setAttribute('aria-pressed', b === button));
+      schedule();
+    });
+
+  canvas.addEventListener('webglcontextlost', e => {
+    e.preventDefault();
+    cancelAnimationFrame(raf);
+    raf = 0;
+  });
+  canvas.addEventListener('webglcontextrestored', () => { if (setup()) schedule(); });
+
+  label();
+  if (!gl) {
+    fail('Browser ini tidak bisa menjalankan WebGL. Coba Chrome, Firefox, atau Safari terbaru, dan pastikan akselerasi perangkat keras aktif.');
+    return;
+  }
+  if (!setup()) return;
+  draw(1, mode.steps);                          // gambar pertama langsung tampil
+
+  // Ukur refresh layar dulu (HP dalam mode hemat daya sering hanya 30 Hz)
+  const stamps = [];
+  requestAnimationFrame(function probe(t) {
+    if (stamps.push(t) < 10) return requestAnimationFrame(probe);
+    const gaps = stamps.slice(1).map((v, i) => v - stamps[i]).sort((a, b) => a - b);
+    refresh = clamp(gaps[gaps.length >> 1], 6, 34);
+    new ResizeObserver(schedule).observe(canvas);
+    schedule();
+  });
+})();
+</script>
+
+</body></html>
